@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/gorilla/websocket"
 	"github.com/segmentio/kafka-go"
 	"log"
@@ -10,12 +11,19 @@ import (
 )
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true }, // biar tidak CORS WebSocket
+	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-var clients = make(map[*websocket.Conn]bool)
+// map user_id -> []connections
+var clients = make(map[string][]*websocket.Conn)
 var mu sync.Mutex
-var broadcast = make(chan string)
+
+type KafkaMessage struct {
+	UserID  string `json:"user_id"`
+	Message string `json:"message"`
+}
+
+var broadcast = make(chan KafkaMessage)
 
 func main() {
 	go kafkaConsumer()
@@ -26,8 +34,15 @@ func main() {
 	log.Fatal(http.ListenAndServe(":8089", nil))
 }
 
-// WebSocket connection handler
+// ---------------- WEBSOCKET --------------------
+
 func handleConnections(w http.ResponseWriter, r *http.Request) {
+	userID := r.URL.Query().Get("user_id")
+	if userID == "" {
+		http.Error(w, "user_id required", http.StatusBadRequest)
+		return
+	}
+
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Println("Upgrade error:", err)
@@ -35,64 +50,79 @@ func handleConnections(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mu.Lock()
-	clients[conn] = true
+	clients[userID] = append(clients[userID], conn)
 	mu.Unlock()
 
-	log.Println("Client connected:", conn.RemoteAddr())
+	log.Println("User connected:", userID)
 
-	// Listen for disconnect
+	// Listen to disconnect
 	for {
 		_, _, err := conn.ReadMessage()
 		if err != nil {
-			log.Println("Client disconnected:", conn.RemoteAddr())
-
 			mu.Lock()
-			delete(clients, conn)
+			removeConn(userID, conn)
 			mu.Unlock()
-
 			conn.Close()
+			log.Println("User disconnected:", userID)
 			break
 		}
 	}
 }
 
-// Broadcast message ke semua client
+func removeConn(userID string, conn *websocket.Conn) {
+	list := clients[userID]
+	newList := []*websocket.Conn{}
+	for _, c := range list {
+		if c != conn {
+			newList = append(newList, c)
+		}
+	}
+	clients[userID] = newList
+}
+
+// ---------------- BROADCASTER --------------------
+
 func websocketBroadcaster() {
 	for msg := range broadcast {
 		mu.Lock()
-		for client := range clients {
-			if client == nil {
-				delete(clients, client)
-				continue
-			}
+		userConns := clients[msg.UserID]
 
-			err := client.WriteMessage(websocket.TextMessage, []byte(msg))
+		for _, conn := range userConns {
+			err := conn.WriteMessage(websocket.TextMessage, []byte(msg.Message))
 			if err != nil {
-				log.Println("WebSocket write error:", err)
-				client.Close()
-				delete(clients, client)
+				removeConn(msg.UserID, conn)
+				conn.Close()
 			}
 		}
+
 		mu.Unlock()
 	}
 }
 
-// Kafka consumer
+// ---------------- KAFKA CONSUMER --------------------
+
 func kafkaConsumer() {
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers: []string{"localhost:9094"},
 		Topic:   "notifications",
-		GroupID: "notif-service",
+		GroupID: "notif-service-group",
 	})
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			log.Println("Error read:", err)
+			log.Println("Kafka read error:", err)
 			continue
 		}
 
-		log.Println("Received from Kafka:", string(msg.Value))
-		broadcast <- string(msg.Value)
+		var data KafkaMessage
+		if err := json.Unmarshal(msg.Value, &data); err != nil {
+			log.Println("JSON error:", err)
+			continue
+		}
+
+		log.Println("Received for user", data.UserID, ":", data.Message)
+
+		broadcast <- data
 	}
 }
